@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: terceirize_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-terceirize}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-terceirize_secret_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-terceirize_contabil}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-terceirize} -d ${POSTGRES_DB:-terceirize_contabil}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: terceirize_app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env.example
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-terceirize}:${POSTGRES_PASSWORD:-terceirize_secret_change_me}@db:5432/${POSTGRES_DB:-terceirize_contabil}
+    ports:
+      - "9030:9030"
+    volumes:
+      - ./:/app
+      - anexos_data:/app/storage/anexos
+
+volumes:
+  pgdata:
+  anexos_data:
