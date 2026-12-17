@@ -43,6 +43,12 @@ from backend.services.usuario_service import sync_usuario_responsavel
 from frontend.theme import MESES_PT, app_shell, regime_badge
 
 
+def _safe_select_val(options: dict, val: str | None, fallback: str = "") -> str:
+    if val and val in options:
+        return val
+    return fallback
+
+
 def _usuario_responsavel_options(db) -> dict[str, str]:
     """Lista todos os usuários ativos do sistema como opções de Responsável."""
     opts = {"": "Nenhum"}
@@ -535,7 +541,11 @@ def register_empresas_pages() -> None:
                         value=RegimeEnum.SIMPLES_NACIONAL.value,
                         label="Regime *",
                     ).classes("w-full")
-                    cont_in = ui.select(cont_opts, value=default_cont, label="Contabilidade").classes("w-full")
+                    cont_in = ui.select(
+                        cont_opts,
+                        value=_safe_select_val(cont_opts, default_cont),
+                        label="Contabilidade",
+                    ).classes("w-full")
                     resp_in = ui.select(resp_opts, value="", label="Responsável Operacional").classes("w-full")
                     with ui.row().classes("w-full gap-2"):
                         possui_ie_in = ui.select({"Sim": "Sim", "Não": "Não"}, value="Não", label="Possui I.E?").classes("w-32")
@@ -990,6 +1000,10 @@ def register_empresas_pages() -> None:
                             },
                         }
                         resp_opts_cad = _usuario_responsavel_options(db)
+                        if empresa.responsavel_id and str(empresa.responsavel_id) not in resp_opts_cad:
+                            r_legado = db.get(ResponsavelOperacional, empresa.responsavel_id)
+                            if r_legado:
+                                resp_opts_cad[str(r_legado.id)] = f"{r_legado.nome} (Legado)"
                         muns_cad = list(
                             db.scalars(
                                 select(Municipio).where(Municipio.ativo.is_(True)).order_by(Municipio.nome)
@@ -1013,12 +1027,16 @@ def register_empresas_pages() -> None:
                             ).props("outlined dense")
                             c_cont = ui.select(
                                 cont_opts_cad,
-                                value=str(empresa.contabilidade_id) if empresa.contabilidade_id else "",
+                                value=_safe_select_val(
+                                    cont_opts_cad, str(empresa.contabilidade_id) if empresa.contabilidade_id else ""
+                                ),
                                 label="Contabilidade Responsável",
                             ).props("outlined dense")
                             c_resp_sel = ui.select(
                                 resp_opts_cad,
-                                value=str(empresa.responsavel_id) if empresa.responsavel_id else "",
+                                value=_safe_select_val(
+                                    resp_opts_cad, str(empresa.responsavel_id) if empresa.responsavel_id else ""
+                                ),
                                 label="Responsável Operacional",
                             ).props("outlined dense")
                             c_ie_possui = ui.select(
@@ -1032,7 +1050,9 @@ def register_empresas_pages() -> None:
                             ).props("outlined dense")
                             c_mun_sel = ui.select(
                                 mun_opts_cad,
-                                value=str(empresa.municipio_id) if empresa.municipio_id else "",
+                                value=_safe_select_val(
+                                    mun_opts_cad, str(empresa.municipio_id) if empresa.municipio_id else ""
+                                ),
                                 label="Município",
                             ).props("outlined dense")
                             c_iss = ui.input(
