@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import date
 import uuid
 
@@ -8,10 +9,12 @@ from backend.core.config import get_settings
 from backend.core.database import SessionLocal
 from backend.models import (
     Anexo,
+    Competencia,
     Contabilidade,
     Empresa,
     RegimeCampo,
     RegimeEnum,
+    ResponsavelOperacional,
     StatusEmpresaEnum,
 )
 from backend.services.prazo_service import gerar_relatorio_gerencial
@@ -126,6 +129,18 @@ def register_dashboard_envios_pages() -> None:
                     empresas_ativas = list(
                         db.scalars(select(Empresa).where(Empresa.status == StatusEmpresaEnum.ATIVA)).all()
                     )
+                    resp_map = {
+                        r.id: r.nome for r in db.scalars(select(ResponsavelOperacional)).all()
+                    }
+                    comp_map = {
+                        c.empresa_id: c
+                        for c in db.scalars(
+                            select(Competencia).where(
+                                Competencia.mes == mes,
+                                Competencia.ano == ano,
+                            )
+                        ).all()
+                    }
                     itens, resumo = gerar_relatorio_gerencial(db=db, mes=mes, ano=ano)
 
                 pct_geral = round((resumo["concluido"] / resumo["total"]) * 100, 1) if resumo["total"] else 0.0
@@ -282,32 +297,47 @@ def register_dashboard_envios_pages() -> None:
                                     f"Concluídas: {st['concluido']}/{st['total']} • Clique para vincular"
                                 ).classes("text-xs text-slate-500 mt-3")
 
-                # Seção de Empresas no Dashboard (resumo limpo + busca rápida)
+                # Seção de Empresas no Dashboard (resumo limpo + pendências + busca rápida)
                 cont_name_map = {str(c.id): c.nome for c in contabilidades}
-                stats_by_emp: dict[str, dict[str, int]] = {}
+                itens_by_emp: dict[str, list] = defaultdict(list)
                 for item in itens:
-                    ek = str(item.empresa_id)
-                    st_e = stats_by_emp.setdefault(
-                        ek, {"total": 0, "concluido": 0, "atrasado": 0, "atencao": 0}
-                    )
-                    st_e["total"] += 1
-                    if item.concluido:
-                        st_e["concluido"] += 1
-                    elif item.prazo_status == "atrasado":
-                        st_e["atrasado"] += 1
-                    elif item.prazo_status == "atencao":
-                        st_e["atencao"] += 1
+                    itens_by_emp[str(item.empresa_id)].append(item)
 
                 emp_rows = []
                 for e in sorted(empresas_ativas, key=lambda x: x.razao_social):
                     ek = str(e.id)
-                    st_e = stats_by_emp.get(ek, {"total": 0, "concluido": 0, "atrasado": 0, "atencao": 0})
-                    if st_e["atrasado"] > 0:
-                        s_lbl, s_col = f"{st_e['atrasado']} atraso(s)", "negative"
-                    elif st_e["atencao"] > 0:
-                        s_lbl, s_col = f"{st_e['atencao']} atenção", "warning"
+                    emp_itens = itens_by_emp.get(ek, [])
+                    comp = comp_map.get(e.id)
+                    pendentes = [i for i in emp_itens if not i.concluido]
+                    atrasados = [i for i in pendentes if i.prazo_status == "atrasado"]
+                    atencao = [i for i in pendentes if i.prazo_status == "atencao"]
+                    concluidos = len(emp_itens) - len(pendentes)
+                    sem_registro = comp is None or concluidos == 0
+
+                    if atrasados:
+                        s_lbl, s_col = f"{len(atrasados)} atraso(s)", "negative"
+                    elif atencao:
+                        s_lbl, s_col = f"{len(atencao)} atenção", "warning"
+                    elif sem_registro and emp_itens:
+                        s_lbl, s_col = "Sem confirmação", "grey"
+                    elif not pendentes and emp_itens:
+                        s_lbl, s_col = "Tudo OK", "positive"
                     else:
-                        s_lbl, s_col = "Em dia", "positive"
+                        s_lbl, s_col = "No prazo", "info"
+
+                    if not pendentes:
+                        faltam_txt = "Nenhuma pendência"
+                    else:
+                        nomes_faltam = [i.label for i in pendentes[:2]]
+                        extra = len(pendentes) - 2
+                        faltam_txt = ", ".join(nomes_faltam) + (f" +{extra}" if extra > 0 else "")
+
+                    op_nome = (
+                        resp_map.get(e.responsavel_id, e.responsavel or "-")
+                        if e.responsavel_id
+                        else (e.responsavel or "-")
+                    )
+
                     emp_rows.append(
                         {
                             "id": ek,
@@ -318,12 +348,59 @@ def register_dashboard_envios_pages() -> None:
                             else "-",
                             "regime": e.regime.label,
                             "regime_color": e.regime.badge_color,
-                            "operacional": e.responsavel or "-",
-                            "progresso": f"{st_e['concluido']}/{st_e['total']}",
+                            "operacional": op_nome,
+                            "progresso": f"{concluidos}/{len(emp_itens)}",
+                            "faltam": faltam_txt,
+                            "qtd_faltam": len(pendentes),
                             "status_label": s_lbl,
                             "status_color": s_col,
+                            "pendentes_detalhe": [
+                                {
+                                    "grupo": p.grupo,
+                                    "label": p.label,
+                                    "venc_legal": p.data_vencimento_legal.strftime("%d/%m/%Y")
+                                    if p.data_vencimento_legal
+                                    else "-",
+                                    "prazo_int": p.data_prazo_interno.strftime("%d/%m/%Y")
+                                    if p.data_prazo_interno
+                                    else "-",
+                                }
+                                for p in pendentes
+                            ],
                         }
                     )
+
+                def _open_dash_faltam(row_emp: dict) -> None:
+                    with ui.dialog() as dlg_f, ui.card().classes("w-full max-w-2xl p-6"):
+                        with ui.row().classes("w-full items-center justify-between mb-3"):
+                            with ui.column().classes("gap-0"):
+                                ui.label(row_emp["razao_social"]).classes("text-lg font-bold text-slate-800")
+                                ui.label(
+                                    f"Pendências {mes:02d}/{ano} • Contabilidade: {row_emp['contabilidade']} • CNPJ: {row_emp['cnpj']}"
+                                ).classes("text-xs text-slate-500")
+                            ui.badge(row_emp["status_label"], color=row_emp["status_color"])
+
+                        p_cols = [
+                            {"name": "grupo", "label": "Grupo", "field": "grupo", "align": "left"},
+                            {"name": "label", "label": "Obrigação / Imposto", "field": "label", "align": "left"},
+                            {"name": "prazo_int", "label": "Meta Interna", "field": "prazo_int", "align": "center"},
+                            {"name": "venc_legal", "label": "Venc. Legal", "field": "venc_legal", "align": "center"},
+                        ]
+                        ui.table(
+                            columns=p_cols,
+                            rows=row_emp["pendentes_detalhe"],
+                            row_key="label",
+                            pagination=10,
+                        ).classes("w-full")
+
+                        with ui.row().classes("w-full justify-end gap-2 mt-4"):
+                            ui.button("Fechar", on_click=dlg_f.close).props("flat no-caps")
+                            ui.button(
+                                "Abrir Empresa",
+                                icon="open_in_new",
+                                on_click=lambda: (dlg_f.close(), ui.navigate.to(f"/empresas/{row_emp['id']}")),
+                            ).props("no-caps color=primary")
+                    dlg_f.open()
 
                 with empresas_box:
                     if not emp_rows:
@@ -339,9 +416,10 @@ def register_dashboard_envios_pages() -> None:
                             {"name": "contabilidade", "label": "Contabilidade", "field": "contabilidade", "align": "left", "sortable": True},
                             {"name": "regime", "label": "Regime", "field": "regime", "align": "left"},
                             {"name": "operacional", "label": "Operacional", "field": "operacional", "align": "left"},
-                            {"name": "progresso", "label": "Progresso", "field": "progresso", "align": "center"},
-                            {"name": "status_label", "label": "Status", "field": "status_label", "align": "center"},
-                            {"name": "acoes", "label": "Abrir", "field": "id", "align": "right"},
+                            {"name": "progresso", "label": "Feitas", "field": "progresso", "align": "center"},
+                            {"name": "faltam", "label": "Faltam", "field": "faltam", "align": "left"},
+                            {"name": "status_label", "label": "Prazo", "field": "status_label", "align": "center"},
+                            {"name": "acoes", "label": "Ações", "field": "id", "align": "right"},
                         ]
                         tbl_emp = ui.table(
                             columns=emp_cols,
@@ -372,11 +450,15 @@ def register_dashboard_envios_pages() -> None:
                             "body-cell-acoes",
                             """
                             <q-td :props="props">
+                                <q-btn v-if="props.row.qtd_faltam > 0" flat dense color="warning" icon="list_alt"
+                                    :label="'Faltam (' + props.row.qtd_faltam + ')'"
+                                    @click="$parent.$emit('ver_faltam_dash', props.row)" />
                                 <q-btn flat dense color="primary" icon="open_in_new"
                                     @click="$parent.$emit('open_emp_dash', props.row.id)" />
                             </q-td>
                             """,
                         )
+                        tbl_emp.on("ver_faltam_dash", lambda e: _open_dash_faltam(e.args))
                         tbl_emp.on("open_emp_dash", lambda e: ui.navigate.to(f"/empresas/{e.args}"))
 
             def on_period_change() -> None:

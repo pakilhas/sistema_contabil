@@ -365,6 +365,9 @@ def register_empresas_pages() -> None:
                             stmt = stmt.where(Empresa.status == StatusEmpresaEnum(state["status"]))
 
                         empresas_todas = list(db.scalars(stmt.order_by(Empresa.razao_social)).all())
+                        resp_map_emp = {
+                            r.id: r.nome for r in db.scalars(select(ResponsavelOperacional)).all()
+                        }
                         comp_map = {
                             c.empresa_id: c
                             for c in db.scalars(
@@ -440,7 +443,11 @@ def register_empresas_pages() -> None:
                                 "cnpj": e.cnpj,
                                 "regime": e.regime.label,
                                 "regime_color": e.regime.badge_color,
-                                "responsavel": e.responsavel or "-",
+                                "responsavel": (
+                                    resp_map_emp.get(e.responsavel_id, e.responsavel or "-")
+                                    if e.responsavel_id
+                                    else (e.responsavel or "-")
+                                ),
                                 "progresso": f"{concluidos}/{len(emp_itens)}",
                                 "faltam": faltam_txt,
                                 "qtd_faltam": len(pendentes),

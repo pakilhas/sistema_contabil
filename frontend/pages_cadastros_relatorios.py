@@ -476,11 +476,13 @@ def register_cadastros_relatorios_pages() -> None:
 
             kpi_row = ui.row().classes("w-full grid grid-cols-3 gap-3")
             alert_box = ui.column().classes("w-full")
+            cont_cards_row = ui.row().classes("w-full grid grid-cols-1 md:grid-cols-3 gap-3")
             box = ui.column().classes("w-full")
 
             def refresh_painel() -> None:
                 kpi_row.clear()
                 alert_box.clear()
+                cont_cards_row.clear()
                 box.clear()
                 with SessionLocal() as db:
                     itens, resumo = gerar_relatorio_gerencial(
@@ -489,6 +491,11 @@ def register_cadastros_relatorios_pages() -> None:
                         ano=int(state["ano"]),
                         responsavel_id=uuid.UUID(resp_id_str) if resp_id_str else None,
                     )
+                    emp_stmt = select(Empresa)
+                    if resp_id_str:
+                        emp_stmt = emp_stmt.where(Empresa.responsavel_id == uuid.UUID(resp_id_str))
+                    minhas_emps = list(db.scalars(emp_stmt).all())
+                    cont_map_op = {c.id: c for c in db.scalars(select(Contabilidade)).all()}
 
                 with alert_box:
                     if resumo["atrasado"] > 0 or resumo["atencao"] > 0:
@@ -511,6 +518,45 @@ def register_cadastros_relatorios_pages() -> None:
                         ui.label("Em Atraso").classes("text-xs text-slate-500")
                         ui.label(str(resumo["atrasado"])).classes("text-2xl font-bold text-slate-800")
 
+                # Resumo das Contabilidades da carteira do usuário operacional
+                emp_cont_count: dict[str, int] = {}
+                for e in minhas_emps:
+                    ck = str(e.contabilidade_id) if e.contabilidade_id else "sem_cont"
+                    emp_cont_count[ck] = emp_cont_count.get(ck, 0) + 1
+
+                cont_stats: dict[str, dict[str, int]] = {}
+                for it in itens:
+                    c_nome = it.contabilidade_nome or "Sem Contabilidade"
+                    cs = cont_stats.setdefault(c_nome, {"total": 0, "concluido": 0, "atrasado": 0})
+                    cs["total"] += 1
+                    if it.concluido:
+                        cs["concluido"] += 1
+                    elif it.prazo_status == "atrasado":
+                        cs["atrasado"] += 1
+
+                with cont_cards_row:
+                    for cid_key, qtd_emp in emp_cont_count.items():
+                        c_obj = cont_map_op.get(uuid.UUID(cid_key)) if cid_key != "sem_cont" else None
+                        c_nome = c_obj.nome if c_obj else "Sem Contabilidade"
+                        cs = cont_stats.get(c_nome, {"total": 0, "concluido": 0, "atrasado": 0})
+                        pct = (cs["concluido"] / cs["total"]) if cs["total"] else 0.0
+                        target_url = f"/empresas?cont={cid_key}"
+                        with (
+                            ui.card()
+                            .classes("p-4 bg-white border border-slate-200 rounded-xl cursor-pointer hover:shadow-md")
+                            .on("click", lambda u=target_url: ui.navigate.to(u))
+                        ):
+                            with ui.row().classes("w-full items-center justify-between"):
+                                ui.label(c_nome).classes("font-bold text-slate-800")
+                                ui.badge(f"{qtd_emp} empresa(s)", color="primary").props("outline")
+                            ui.label(
+                                f"Responsável Contab.: {c_obj.responsavel or '-'}" if c_obj else "Sem vínculo"
+                            ).classes("text-xs text-slate-500 mt-1")
+                            ui.linear_progress(value=pct, show_value=False).props("rounded size=6px color=positive").classes("mt-2")
+                            ui.label(
+                                f"{cs['concluido']}/{cs['total']} concluídas • {cs['atrasado']} atraso(s)"
+                            ).classes("text-xs text-slate-600 mt-1")
+
                 if state["filtro"] == "pendentes":
                     lista = [i for i in itens if not i.concluido]
                 elif state["filtro"] == "concluido":
@@ -524,6 +570,7 @@ def register_cadastros_relatorios_pages() -> None:
                         "empresa_id": str(i.empresa_id),
                         "chave": i.chave,
                         "razao_social": i.razao_social,
+                        "contabilidade": i.contabilidade_nome,
                         "grupo": i.grupo,
                         "obrigacao": i.label,
                         "prazo_int": i.data_prazo_interno.strftime("%d/%m/%Y") if i.data_prazo_interno else "-",
@@ -535,6 +582,7 @@ def register_cadastros_relatorios_pages() -> None:
                 ]
                 cols = [
                     {"name": "razao_social", "label": "Empresa", "field": "razao_social", "align": "left"},
+                    {"name": "contabilidade", "label": "Contabilidade", "field": "contabilidade", "align": "left"},
                     {"name": "grupo", "label": "Aba / Grupo", "field": "grupo", "align": "left"},
                     {"name": "obrigacao", "label": "Obrigação", "field": "obrigacao", "align": "left"},
                     {"name": "prazo_int", "label": "Prazo Interno", "field": "prazo_int", "align": "center"},
