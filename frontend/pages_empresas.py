@@ -87,6 +87,7 @@ def register_empresas_pages() -> None:
             "q": "",
             "regime": "todos",
             "status": "todos",
+            "prazo_filtro": "todos",
             "mes": date.today().month,
             "ano": date.today().year,
             "page": 1,
@@ -321,22 +322,23 @@ def register_empresas_pages() -> None:
                                 .props("outlined dense")
                                 .classes("w-24")
                             )
+                            prazo_sel = (
+                                ui.select(
+                                    {
+                                        "todos": "Todos os Prazos",
+                                        "atrasado": "Com Atraso Legal",
+                                        "atencao": "Na Meta Interna (Atenção)",
+                                        "sem_registro": "Sem Confirmação no Mês",
+                                        "ok": "Tudo Concluído (OK)",
+                                    },
+                                    value=state["prazo_filtro"],
+                                    label="Situação / Prazo",
+                                )
+                                .props("outlined dense")
+                                .classes("w-52")
+                            )
 
                     with SessionLocal() as db:
-                        # Contagem por regime dentro do filtro de contabilidade
-                        base_no_reg = select(Empresa)
-                        if not is_admin and user_info.get("responsavel_id"):
-                            base_no_reg = base_no_reg.where(
-                                Empresa.responsavel_id == uuid.UUID(user_info["responsavel_id"])
-                            )
-                        if state["cont"] == "sem_cont":
-                            base_no_reg = base_no_reg.where(Empresa.contabilidade_id.is_(None))
-                        elif state["cont"] and state["cont"] != "all":
-                            base_no_reg = base_no_reg.where(
-                                Empresa.contabilidade_id == uuid.UUID(state["cont"])
-                            )
-
-                        # Monta query filtrada (sem filtrar por competência na listagem para não esconder empresas novas)
                         stmt = select(Empresa)
                         if not is_admin and user_info.get("responsavel_id"):
                             stmt = stmt.where(
@@ -362,18 +364,7 @@ def register_empresas_pages() -> None:
                         if state["status"] != "todos":
                             stmt = stmt.where(Empresa.status == StatusEmpresaEnum(state["status"]))
 
-                        total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-                        total_pages = max(1, (total + state["page_size"] - 1) // state["page_size"])
-                        if state["page"] > total_pages:
-                            state["page"] = total_pages
-
-                        empresas = list(
-                            db.scalars(
-                                stmt.order_by(Empresa.razao_social)
-                                .offset((state["page"] - 1) * state["page_size"])
-                                .limit(state["page_size"])
-                            ).all()
-                        )
+                        empresas_todas = list(db.scalars(stmt.order_by(Empresa.razao_social)).all())
                         comp_map = {
                             c.empresa_id: c
                             for c in db.scalars(
@@ -383,43 +374,132 @@ def register_empresas_pages() -> None:
                                 )
                             ).all()
                         }
+                        cid_param = (
+                            uuid.UUID(state["cont"])
+                            if state["cont"] not in ("", "all", "sem_cont")
+                            else None
+                        )
+                        rid_param = (
+                            uuid.UUID(user_info["responsavel_id"])
+                            if (not is_admin and user_info.get("responsavel_id"))
+                            else None
+                        )
+                        itens_rel, _ = gerar_relatorio_gerencial(
+                            db=db,
+                            mes=int(state["mes"]),
+                            ano=int(state["ano"]),
+                            contabilidade_id=cid_param,
+                            responsavel_id=rid_param,
+                        )
+
+                    # Agrupa pendências e prazos por empresa
+                    itens_by_emp: dict[str, list] = defaultdict(list)
+                    for it in itens_rel:
+                        itens_by_emp[str(it.empresa_id)].append(it)
+
+                    empresa_cards_data = []
+                    kpi_cont = {"atrasado": 0, "atencao": 0, "sem_registro": 0, "ok": 0}
+                    for e in empresas_todas:
+                        ek = str(e.id)
+                        emp_itens = itens_by_emp.get(ek, [])
+                        comp = comp_map.get(e.id)
+                        pendentes = [i for i in emp_itens if not i.concluido]
+                        atrasados = [i for i in pendentes if i.prazo_status == "atrasado"]
+                        atencao = [i for i in pendentes if i.prazo_status == "atencao"]
+                        concluidos = len(emp_itens) - len(pendentes)
+                        sem_registro = comp is None or concluidos == 0
+
+                        if atrasados:
+                            st_key, st_lbl, st_col = "atrasado", f"{len(atrasados)} atraso(s)", "negative"
+                        elif atencao:
+                            st_key, st_lbl, st_col = "atencao", f"{len(atencao)} atenção", "warning"
+                        elif sem_registro and emp_itens:
+                            st_key, st_lbl, st_col = "sem_registro", "Sem confirmação", "grey"
+                        elif not pendentes and emp_itens:
+                            st_key, st_lbl, st_col = "ok", "Tudo OK", "positive"
+                        else:
+                            st_key, st_lbl, st_col = "no_prazo", "No prazo", "info"
+
+                        if st_key in kpi_cont:
+                            kpi_cont[st_key] += 1
+
+                        if state["prazo_filtro"] != "todos" and st_key != state["prazo_filtro"]:
+                            continue
+
+                        if not pendentes:
+                            faltam_txt = "Nenhuma pendência"
+                        else:
+                            nomes_faltam = [i.label for i in pendentes[:3]]
+                            extra = len(pendentes) - 3
+                            faltam_txt = ", ".join(nomes_faltam) + (f" +{extra}" if extra > 0 else "")
+
+                        empresa_cards_data.append(
+                            {
+                                "id": ek,
+                                "razao_social": e.razao_social,
+                                "cnpj": e.cnpj,
+                                "regime": e.regime.label,
+                                "regime_color": e.regime.badge_color,
+                                "responsavel": e.responsavel or "-",
+                                "progresso": f"{concluidos}/{len(emp_itens)}",
+                                "faltam": faltam_txt,
+                                "qtd_faltam": len(pendentes),
+                                "prazo_label": st_lbl,
+                                "prazo_color": st_col,
+                                "pendentes_detalhe": [
+                                    {
+                                        "grupo": p.grupo,
+                                        "label": p.label,
+                                        "venc_legal": p.data_vencimento_legal.strftime("%d/%m/%Y")
+                                        if p.data_vencimento_legal
+                                        else "-",
+                                        "prazo_int": p.data_prazo_interno.strftime("%d/%m/%Y")
+                                        if p.data_prazo_interno
+                                        else "-",
+                                        "status": p.prazo_status,
+                                    }
+                                    for p in pendentes
+                                ],
+                            }
+                        )
+
+                    # Barra compacta de alertas / resumo da contabilidade
+                    with ui.row().classes("w-full grid grid-cols-2 md:grid-cols-4 gap-3"):
+                        for k_lbl, k_val, k_cor in [
+                            ("Com Atraso Legal", kpi_cont["atrasado"], "#DC2626"),
+                            ("Na Meta Interna (Atenção)", kpi_cont["atencao"], "#D97706"),
+                            ("Sem Confirmação no Mês", kpi_cont["sem_registro"], "#64748B"),
+                            ("Tudo Concluído (OK)", kpi_cont["ok"], "#059669"),
+                        ]:
+                            with ui.card().classes("p-3 bg-white border border-slate-200 rounded-xl").style(
+                                f"border-left: 4px solid {k_cor};"
+                            ):
+                                ui.label(k_lbl).classes("text-[11px] font-semibold text-slate-500")
+                                ui.label(str(k_val)).classes("text-xl font-bold text-slate-800")
+
+                    total = len(empresa_cards_data)
+                    total_pages = max(1, (total + state["page_size"] - 1) // state["page_size"])
+                    if state["page"] > total_pages:
+                        state["page"] = total_pages
+                    start_idx = (state["page"] - 1) * state["page_size"]
+                    rows_data = empresa_cards_data[start_idx : start_idx + state["page_size"]]
 
                     ui.label(f"{total} empresa(s) encontrada(s)").classes("text-xs text-slate-500")
 
-                    if not empresas:
+                    if not rows_data:
                         with ui.card().classes("w-full p-8 items-center text-center bg-white rounded-xl"):
                             ui.icon("inbox", size="xl").classes("text-slate-300")
                             ui.label("Nenhuma empresa encontrada com os filtros atuais.").classes(
                                 "text-slate-500"
                             )
                     else:
-                        rows_data = []
-                        for e in empresas:
-                            comp = comp_map.get(e.id)
-                            comp_status = comp.status.value.upper() if comp else "ABERTA"
-                            rows_data.append(
-                                {
-                                    "id": str(e.id),
-                                    "codigo": e.codigo or "-",
-                                    "razao_social": e.razao_social,
-                                    "cnpj": e.cnpj,
-                                    "regime": e.regime.label,
-                                    "regime_color": e.regime.badge_color,
-                                    "municipio": e.municipio or "-",
-                                    "vencimento_iss": e.vencimento_iss or "-",
-                                    "responsavel": e.responsavel or "-",
-                                    "comp_status": comp_status,
-                                }
-                            )
                         columns = [
-                            {"name": "codigo", "label": "Cód.", "field": "codigo", "align": "left"},
-                            {"name": "razao_social", "label": "Razão Social", "field": "razao_social", "align": "left", "sortable": True},
-                            {"name": "cnpj", "label": "CNPJ", "field": "cnpj", "align": "left"},
+                            {"name": "razao_social", "label": "Empresa", "field": "razao_social", "align": "left", "sortable": True},
                             {"name": "regime", "label": "Regime", "field": "regime", "align": "left"},
-                            {"name": "municipio", "label": "Município", "field": "municipio", "align": "left"},
-                            {"name": "vencimento_iss", "label": "Venc. ISS", "field": "vencimento_iss", "align": "center"},
                             {"name": "responsavel", "label": "Operacional", "field": "responsavel", "align": "left"},
-                            {"name": "comp_status", "label": "Comp.", "field": "comp_status", "align": "center"},
+                            {"name": "progresso", "label": "Feitas", "field": "progresso", "align": "center"},
+                            {"name": "faltam", "label": "Obrigações que Faltam", "field": "faltam", "align": "left"},
+                            {"name": "prazo_label", "label": "Prazo", "field": "prazo_label", "align": "center"},
                             {"name": "acoes", "label": "Ações", "field": "id", "align": "right"},
                         ]
                         tbl = ui.table(columns=columns, rows=rows_data, row_key="id").classes(
@@ -436,15 +516,59 @@ def register_empresas_pages() -> None:
                             """,
                         )
                         tbl.add_slot(
+                            "body-cell-prazo_label",
+                            """
+                            <q-td :props="props">
+                                <q-badge :color="props.row.prazo_color">{{ props.value }}</q-badge>
+                            </q-td>
+                            """,
+                        )
+                        tbl.add_slot(
                             "body-cell-acoes",
                             """
                             <q-td :props="props">
+                                <q-btn v-if="props.row.qtd_faltam > 0" flat dense color="warning" icon="list_alt"
+                                    :label="'Faltam (' + props.row.qtd_faltam + ')'"
+                                    @click="$parent.$emit('ver_faltam', props.row)" />
                                 <q-btn flat dense color="primary" icon="open_in_new" label="Abrir"
                                     @click="$parent.$emit('open_empresa', props.row.id)" />
                             </q-td>
                             """,
                         )
+                        tbl.on("ver_faltam", lambda e: open_faltam_dialog(e.args))
                         tbl.on("open_empresa", lambda e: ui.navigate.to(f"/empresas/{e.args}"))
+
+                    def open_faltam_dialog(row_emp: dict) -> None:
+                        with ui.dialog() as dlg_f, ui.card().classes("w-full max-w-2xl p-6"):
+                            with ui.row().classes("w-full items-center justify-between mb-3"):
+                                with ui.column().classes("gap-0"):
+                                    ui.label(row_emp["razao_social"]).classes("text-lg font-bold text-slate-800")
+                                    ui.label(
+                                        f"Pendências da Competência {int(state['mes']):02d}/{int(state['ano'])} • CNPJ: {row_emp['cnpj']}"
+                                    ).classes("text-xs text-slate-500")
+                                ui.badge(row_emp["prazo_label"], color=row_emp["prazo_color"])
+
+                            p_cols = [
+                                {"name": "grupo", "label": "Grupo", "field": "grupo", "align": "left"},
+                                {"name": "label", "label": "Obrigação / Imposto", "field": "label", "align": "left"},
+                                {"name": "prazo_int", "label": "Meta Interna", "field": "prazo_int", "align": "center"},
+                                {"name": "venc_legal", "label": "Venc. Legal", "field": "venc_legal", "align": "center"},
+                            ]
+                            ui.table(
+                                columns=p_cols,
+                                rows=row_emp["pendentes_detalhe"],
+                                row_key="label",
+                                pagination=10,
+                            ).classes("w-full")
+
+                            with ui.row().classes("w-full justify-end gap-2 mt-4"):
+                                ui.button("Fechar", on_click=dlg_f.close).props("flat no-caps")
+                                ui.button(
+                                    "Abrir Empresa para Preencher",
+                                    icon="open_in_new",
+                                    on_click=lambda: (dlg_f.close(), ui.navigate.to(f"/empresas/{row_emp['id']}")),
+                                ).props("no-caps color=primary")
+                        dlg_f.open()
 
                     with ui.row().classes("w-full justify-end items-center gap-2"):
                         ui.button(
@@ -463,6 +587,7 @@ def register_empresas_pages() -> None:
                         state["q"] = search_input.value or ""
                         state["regime"] = regime_select.value or "todos"
                         state["status"] = status_select.value or "todos"
+                        state["prazo_filtro"] = prazo_sel.value or "todos"
                         state["mes"] = int(mes_sel.value or date.today().month)
                         state["ano"] = int(ano_in.value or date.today().year)
                         state["page"] = 1
@@ -471,6 +596,7 @@ def register_empresas_pages() -> None:
                     search_input.on("keydown.enter", lambda _: on_filter_change())
                     regime_select.on("update:model-value", lambda _: on_filter_change())
                     status_select.on("update:model-value", lambda _: on_filter_change())
+                    prazo_sel.on("update:model-value", lambda _: on_filter_change())
                     mes_sel.on("update:model-value", lambda _: on_filter_change())
                     ano_in.on("update:model-value", lambda _: on_filter_change())
 
