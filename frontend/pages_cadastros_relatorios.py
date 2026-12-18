@@ -218,10 +218,33 @@ def register_cadastros_relatorios_pages() -> None:
                                 <q-td :props="props">
                                     <q-btn flat dense color="primary" icon="edit" label="Editar"
                                         @click="$parent.$emit('edit_mun', props.row)" />
+                                    <q-btn flat dense color="negative" icon="delete"
+                                        @click="$parent.$emit('del_mun', props.row)" />
                                 </q-td>
                                 """,
                             )
                             tbl.on("edit_mun", lambda e: open_mun_dialog(e.args))
+                            tbl.on("del_mun", lambda e: confirm_delete_mun(e.args))
+
+                    def confirm_delete_mun(row: dict) -> None:
+                        with ui.dialog() as dlg_del, ui.card().classes("p-6 max-w-sm"):
+                            ui.label("Excluir Município?").classes("text-lg font-bold text-slate-800")
+                            ui.label(f"Deseja excluir '{row['nome']}'?").classes("text-sm text-slate-600 mt-1")
+
+                            def do_del_mun() -> None:
+                                with SessionLocal() as db:
+                                    obj = db.get(Municipio, uuid.UUID(row["id"]))
+                                    if obj:
+                                        db.delete(obj)
+                                        db.commit()
+                                dlg_del.close()
+                                ui.notify("Município excluído!", type="info")
+                                refresh_mun()
+
+                            with ui.row().classes("w-full justify-end gap-2 mt-4"):
+                                ui.button("Cancelar", on_click=dlg_del.close).props("flat no-caps")
+                                ui.button("Excluir", on_click=do_del_mun).props("no-caps color=negative")
+                        dlg_del.open()
 
                     def open_mun_dialog(row: dict | None) -> None:
                         with ui.dialog() as dlg, ui.card().classes("w-full max-w-sm p-6"):

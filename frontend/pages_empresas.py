@@ -1254,7 +1254,11 @@ def register_empresas_pages() -> None:
                             ui.notify("Dados cadastrais atualizados!", type="positive")
 
                         if is_admin_user:
-                            with ui.row().classes("w-full justify-end mt-4"):
+                            with ui.row().classes("w-full justify-end items-center gap-2 mt-4"):
+                                ui.button(
+                                    icon="delete",
+                                    on_click=lambda: confirm_delete_empresa(),
+                                ).props("outline color=negative").tooltip("Excluir Empresa")
                                 ui.button("Salvar Dados Cadastrais", icon="save", on_click=save_cadastral).props(
                                     "no-caps color=primary"
                                 )
